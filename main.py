@@ -14,6 +14,7 @@ app = FastAPI()
 # 允許的前端來源由環境變數設定（逗號分隔），上線時加入正式網域
 ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
 
+# 本機/快速啟動用：自動建表。正式環境改用 Alembic migration（alembic upgrade head）管理 schema。
 Base.metadata.create_all(bind=engine)
 
 app.add_middleware(

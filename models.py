@@ -1,6 +1,7 @@
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, UniqueConstraint
 from sqlalchemy.sql import func
 from database import Base
+
 
 class User(Base):
     __tablename__ = "users"
@@ -11,8 +12,13 @@ class User(Base):
     password   = Column(String, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
+
 class Bookmark(Base):
     __tablename__ = "bookmarks"
+    # 由資料庫保證「同一使用者不能重複收藏同一篇」，根除併發下的重複寫入
+    __table_args__ = (
+        UniqueConstraint("user_id", "article_id", name="uq_user_article"),
+    )
 
     id           = Column(Integer, primary_key=True, index=True)
     user_id      = Column(Integer, ForeignKey("users.id"), nullable=False)

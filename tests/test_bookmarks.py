@@ -74,3 +74,23 @@ def test_cache_returns_consistent_data_after_write(client, auth_headers):
     second = client.get("/bookmarks", headers=auth_headers).json()  # 命中快取
     assert first == second
     assert len(second) == 1
+
+
+def test_pagination(client, auth_headers):
+    # 加入 3 個書籤
+    for i in range(3):
+        item = dict(SAMPLE, article_id=200 + i, title=f"文章{i}")
+        assert client.post("/bookmarks", json=item, headers=auth_headers).status_code == 200
+
+    # limit=2 → 回 2 筆
+    page1 = client.get("/bookmarks?limit=2&offset=0", headers=auth_headers).json()
+    assert len(page1) == 2
+    # offset=2 → 剩 1 筆
+    page2 = client.get("/bookmarks?limit=2&offset=2", headers=auth_headers).json()
+    assert len(page2) == 1
+
+
+def test_pagination_invalid_params_rejected(client, auth_headers):
+    # limit 超過上限 / 負數 offset 應被 422 擋下
+    assert client.get("/bookmarks?limit=999", headers=auth_headers).status_code == 422
+    assert client.get("/bookmarks?offset=-1", headers=auth_headers).status_code == 422

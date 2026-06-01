@@ -1,5 +1,6 @@
-from fastapi import APIRouter, HTTPException, Depends, Header
+from fastapi import APIRouter, HTTPException, Depends, Header, Query
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel
 from database import get_db
 from models import Bookmark
@@ -45,36 +46,32 @@ def _serialize(bm: Bookmark) -> dict:
 
 
 @router.get("")
-def get_bookmarks(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)):
-    # 1) 先查 Redis（cache-aside 讀取）
+def get_bookmarks(
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
+):
+    # 先查 Redis（cache-aside），快取整份列表後再於記憶體分頁
     cached = cache.get_bookmarks(user_id)
-    if cached is not None:
-        return cached
-
-    # 2) Cache miss → 查資料庫
-    rows = db.query(Bookmark).filter(Bookmark.user_id == user_id).all()
-    data = [_serialize(bm) for bm in rows]
-
-    # 3) 回填快取，下次同一使用者直接命中
-    cache.set_bookmarks(user_id, data)
-    return data
+    if cached is None:
+        rows = db.query(Bookmark).filter(Bookmark.user_id == user_id).all()
+        cached = [_serialize(bm) for bm in rows]
+        cache.set_bookmarks(user_id, cached)
+    return cached[offset:offset + limit]
 
 
 @router.post("")
 def add_bookmark(data: BookmarkIn, db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)):
-    existing = db.query(Bookmark).filter(
-        Bookmark.user_id == user_id,
-        Bookmark.article_id == data.article_id
-    ).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="已經加入書籤了")
-
     bm = Bookmark(user_id=user_id, **data.model_dump())
     db.add(bm)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # 由 (user_id, article_id) unique 約束擋下重複收藏（含併發情況）
+        db.rollback()
+        raise HTTPException(status_code=400, detail="已經加入書籤了")
     db.refresh(bm)
-
-    # 資料變動 → 讓快取失效，避免讀到舊列表
     cache.invalidate(user_id)
     return _serialize(bm)
 
@@ -89,6 +86,5 @@ def remove_bookmark(article_id: int, db: Session = Depends(get_db), user_id: int
         raise HTTPException(status_code=404, detail="書籤不存在")
     db.delete(bm)
     db.commit()
-
     cache.invalidate(user_id)
     return {"message": "已移除書籤"}

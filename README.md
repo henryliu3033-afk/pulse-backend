@@ -3,7 +3,12 @@
 > 科技媒體部落格 **PULSE** 的後端服務 — FastAPI + PostgreSQL + Redis
 > A RESTful backend for a tech-media blog: user auth (JWT) and a per-user bookmark system with Redis caching.
 
+**線上 API（Live）**：https://pulse-backend-production-daef.up.railway.app
+**互動式 API 文件（Swagger）**：https://pulse-backend-production-daef.up.railway.app/docs
+
 前端 Demo：https://pulse-omega-three.vercel.app ・ 前端原始碼：https://github.com/henryliu3033-afk/pulse
+
+> 部署：後端 FastAPI 部署於 Railway（含 PostgreSQL 與 Redis 服務）；前端 React 部署於 Vercel。
 
 ---
 
@@ -25,6 +30,7 @@ FastAPI ── routers/user.py        註冊・登入
         ├─ routers/bookmarks.py   書籤 CRUD（需登入）
         ├─ auth.py                JWT 簽發 / 驗證
         ├─ cache.py               Redis 快取層（cache-aside）
+        ├─ ratelimit.py           Redis 限流（登入防暴力破解）
         ├─ models.py              SQLAlchemy ORM（User / Bookmark）
         └─ database.py            PostgreSQL 連線 / Session
    │                                  │
@@ -53,13 +59,19 @@ FastAPI ── routers/user.py        註冊・登入
 
 > 設計取捨：因為加了 TTL + 寫入即失效，最壞情況下使用者看到的書籤資料延遲不超過一次寫入，且絕不會因快取造成資料遺失。
 
+## 進階功能：分頁與限流
+
+- **分頁**：`GET /bookmarks` 支援 `limit`（1–100，預設 20）與 `offset` 查詢參數，避免一次回傳整份列表；參數用 FastAPI `Query(ge=, le=)` 驗證，超出範圍回 422。
+- **限流（rate limiting）**：登入端點以 Redis 固定視窗計數，每個 IP 60 秒內最多 10 次，超過回 **429**，防止密碼暴力破解。這是 Redis 在「快取」之外的第二個用途。Redis 不可用時放行（best-effort）。
+- **唯一約束**：`(user_id, article_id)` 加上 DB unique 約束，由資料庫保證「同一使用者不重複收藏同一篇」，並在寫入時捕捉 `IntegrityError` 回 400，根除併發重複。
+
 ## API 端點
 
 | Method | Path | 說明 | 需登入 |
 |--------|------|------|:--:|
 | POST | `/users/register` | 註冊（name / email / password） | – |
 | POST | `/users/login` | 登入，回傳 JWT | – |
-| GET | `/bookmarks` | 取得自己的書籤列表（走快取） | ✅ |
+| GET | `/bookmarks?limit=&offset=` | 取得自己的書籤列表（走快取、支援分頁） | ✅ |
 | POST | `/bookmarks` | 新增書籤 | ✅ |
 | DELETE | `/bookmarks/{article_id}` | 移除書籤 | ✅ |
 
@@ -80,7 +92,19 @@ cp .env.example .env
 uvicorn main:app --reload
 ```
 
-啟動時 `Base.metadata.create_all` 會自動建立資料表。
+啟動時 `Base.metadata.create_all` 會自動建立資料表（本機零設定快速啟動用）。
+
+## 資料庫 Migration（Alembic）
+
+正式環境以 **Alembic** 管理 schema 版本，而非僅靠 `create_all`：
+
+```bash
+alembic upgrade head                          # 套用至最新 schema
+alembic revision --autogenerate -m "描述"     # 改了 models 後產生新 migration
+alembic downgrade -1                          # 回退一版
+```
+
+`alembic/env.py` 直接讀取 `DATABASE_URL`（與 app 同源，含 `postgres://` 正規化），並以 `Base.metadata` 為比對來源；初始 migration 已涵蓋 `users`、`bookmarks` 兩表與 `(user_id, article_id)` unique 約束。`create_all` 保留作為本機快速啟動之用。
 
 ## 環境變數
 
@@ -99,10 +123,10 @@ uvicorn main:app --reload
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
-pytest -q          # 15 個測試
+pytest -q          # 18 個測試
 ```
 
-覆蓋範圍：註冊／重複 email／email 格式驗證、登入成功與失敗、密碼確實為 bcrypt 雜湊（非明碼）、書籤新增／查詢／重複／刪除、未授權與壞 token 被擋、以及**不同使用者只看得到自己的書籤**。
+覆蓋範圍：註冊／重複 email／email 格式驗證、登入成功與失敗、密碼確實為 bcrypt 雜湊（非明碼）、書籤新增／查詢／重複／刪除、未授權與壞 token 被擋、**不同使用者只看得到自己的書籤**、分頁參數驗證、以及登入限流（第 11 次回 429）。
 
 > 寫測試時意外抓到一個真 bug：書籤列表在「快取未命中」時 `created_at` 由 FastAPI 序列化成 ISO 格式，但「命中快取」時回的是我自己 `str(datetime)` 存的格式，兩者不一致。已修正為統一輸出 `isoformat()`——這正是測試的價值。
 
@@ -123,10 +147,9 @@ pytest -q          # 15 個測試
 前端放在 `Authorization: Bearer` header。Token 內含 `exp`，後端用 `datetime.now(timezone.utc)` 計算（避免時區 bug），過期 `jwt.decode` 會丟例外，被擋下回 401。
 
 **Q：併發下兩個請求同時加同一個書籤會怎樣？**
-目前用「先查存在再寫入」，理論上有 race condition。正式環境我會在 `(user_id, article_id)` 加 DB unique 約束，由資料庫保證唯一，重複寫入時捕捉 IntegrityError 回 400。
+已在 `(user_id, article_id)` 加上 DB unique 約束，由**資料庫層**保證唯一——即使兩個請求同時通過應用層檢查，第二筆寫入會違反約束、丟 `IntegrityError`，我在 `add_bookmark` 捕捉它並回 400。把唯一性交給資料庫，才是併發安全的正解（光靠「先查再寫」會有 race condition）。
 
 ## 已知可改進（誠實揭露）
 
-- `(user_id, article_id)` 應加 DB unique 約束以根除併發重複。
-- 已有 pytest 整合測試（15 個）；可再補上 token 過期、併發等邊界案例。
+- 已有 pytest 整合測試（18 個）；可再補上 token 過期等邊界案例。
 - 可加 refresh token 機制延長登入體驗。
